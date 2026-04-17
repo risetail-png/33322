@@ -1,0 +1,99 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+    - name: リポジトリを取得
+      uses: actions/checkout@v4
+
+    - name: Python 3.11 をセットアップ
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Poppler をダウンロードして配置
+      run: |
+        $url = "https://github.com/oschwartz10612/poppler-windows/releases/download/v24.02.0-0/Release-24.02.0-0.zip"
+        Invoke-WebRequest -Uri $url -OutFile poppler.zip
+        Expand-Archive -Path poppler.zip -DestinationPath C:\poppler -Force
+        $bin = Get-ChildItem C:\poppler -Recurse -Filter "pdftoppm.exe" | Select-Object -First 1 -ExpandProperty DirectoryName
+        echo $bin | Out-File -Append -FilePath $env:GITHUB_PATH
+        echo "POPPLER_BIN=$bin" | Out-File -Append -FilePath $env:GITHUB_ENV
+
+    - name: 動作確認
+      run: |
+        pdftoppm -v
+
+    - name: Pythonライブラリをインストール
+      run: |
+        pip install --upgrade pip
+        pip install pikepdf pypdf pdf2image pillow paddleocr paddlepaddle pyinstaller tkinterdnd2
+
+    - name: PaddleOCR モデルを事前ダウンロード
+      run: |
+        python -c "
+        import logging; logging.getLogger('ppocr').setLevel(logging.ERROR)
+        from paddleocr import PaddleOCR
+        try:
+            PaddleOCR(use_textline_orientation=True, lang='japanese')
+        except TypeError:
+            PaddleOCR(use_angle_cls=True, lang='japan')
+        "
+
+    - name: EXEをビルド
+      run: |
+        $bin = $env:POPPLER_BIN
+        $spec = @"
+        # -*- mode: python -*-
+        import os
+        from PyInstaller.utils.hooks import collect_all
+
+        binaries = []
+        for exe in ['pdftoppm.exe', 'pdfinfo.exe', 'pdftopdf.exe', 'pdftotext.exe']:
+            p = os.path.join(r'$bin', exe)
+            if os.path.exists(p):
+                binaries.append((p, 'poppler'))
+
+        datas_tk, binaries_tk, hiddenimports_tk = collect_all('tkinterdnd2')
+        datas_paddle, binaries_paddle, hiddenimports_paddle = collect_all('paddleocr')
+
+        # PaddleOCR キャッシュディレクトリ（モデルファイル）を同梱
+        import os, pathlib
+        paddle_home = pathlib.Path.home() / '.paddleocr'
+        paddle_datas = []
+        if paddle_home.exists():
+            paddle_datas.append((str(paddle_home), '.paddleocr'))
+
+        a = Analysis(
+            ['bridge_pdf_link_app.py'],
+            binaries=binaries + binaries_tk + binaries_paddle,
+            datas=datas_tk + datas_paddle + paddle_datas,
+            hiddenimports=hiddenimports_tk + hiddenimports_paddle + [
+                'PIL._tkinter_finder',
+                'paddle',
+                'paddleocr',
+            ],
+        )
+        pyz = PYZ(a.pure)
+        exe = EXE(pyz, a.scripts, a.binaries, a.datas,
+                  name='橋梁点検PDFリンク追加ツール',
+                  console=False, onefile=True)
+        "@
+        $spec | Out-File -FilePath build.spec -Encoding utf8
+        pyinstaller build.spec
+
+    - name: ビルド成果物をアップロード
+      uses: actions/upload-artifact@v4
+      with:
+        name: 橋梁点検PDFリンク追加ツール-Windows
+        path: dist/橋梁点検PDFリンク追加ツール.exe
+        retention-days: 30
+
+
